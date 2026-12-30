@@ -36,13 +36,29 @@ static inline float hsum256(__m256 v) {
 #define AC_THIRD_QTR (3u << 30)
 
 /* ---------- Model parameters ---------- */
-static float W_e[VOCAB * D_EMB];        /* embedding */
-static float W_ih[4 * D_HID * D_EMB];   /* LSTM input weights */
-static float W_hh[4 * D_HID * D_HID];   /* LSTM recurrent weights */
-static float b_ih[4 * D_HID];           /* LSTM input bias */
-static float b_hh[4 * D_HID];           /* LSTM recurrent bias */
-static float W_hy[VOCAB * D_HID];       /* output weights */
-static float b_y[VOCAB];                /* output bias */
+static float W_e[VOCAB * D_EMB];        /* embedding (float32) */
+static float W_ih[4 * D_HID * D_EMB];   /* LSTM input weights (float32) */
+static float W_hh[4 * D_HID * D_HID];   /* LSTM recurrent weights (float32) */
+static float b_ih[4 * D_HID];           /* LSTM input bias (float32) */
+static float b_hh[4 * D_HID];           /* LSTM recurrent bias (float32) */
+static float W_hy[VOCAB * D_HID];       /* output weights (float32) */
+static float b_y[VOCAB];                /* output bias (float32) */
+
+/* int8 quantized parameters */
+static int8_t W_e_q[VOCAB * D_EMB];
+static int8_t W_ih_q[4 * D_HID * D_EMB];
+static int8_t W_hh_q[4 * D_HID * D_HID];
+static int8_t b_ih_q[4 * D_HID];
+static int8_t b_hh_q[4 * D_HID];
+static int8_t W_hy_q[VOCAB * D_HID];
+static int8_t b_y_q[VOCAB];
+static float W_e_scales[VOCAB];           /* per-row scales for embedding */
+static float W_ih_scales[4 * D_HID];      /* per-row scales for W_ih */
+static float W_hh_scales[4 * D_HID];      /* per-row scales for W_hh */
+static float b_ih_scale, b_hh_scale;      /* per-tensor scales for biases */
+static float W_hy_scales[VOCAB];          /* per-row scales for W_hy */
+static float b_y_scale;                   /* per-tensor scale for output bias */
+static int model_is_int8 = 0;
 
 /* ---------- Model loading ---------- */
 static int load_model(const char *path) {
@@ -64,13 +80,46 @@ static int load_model(const char *path) {
         fprintf(stderr, "Bad VOCAB\n"); return -1;
     }
 
-    if (fread(W_e, sizeof(float), VOCAB * D_EMB, f) != VOCAB * D_EMB) return -1;
-    if (fread(W_ih, sizeof(float), 4 * D_HID * D_EMB, f) != 4 * D_HID * D_EMB) return -1;
-    if (fread(W_hh, sizeof(float), 4 * D_HID * D_HID, f) != 4 * D_HID * D_HID) return -1;
-    if (fread(b_ih, sizeof(float), 4 * D_HID, f) != 4 * D_HID) return -1;
-    if (fread(b_hh, sizeof(float), 4 * D_HID, f) != 4 * D_HID) return -1;
-    if (fread(W_hy, sizeof(float), VOCAB * D_HID, f) != VOCAB * D_HID) return -1;
-    if (fread(b_y, sizeof(float), VOCAB, f) != VOCAB) return -1;
+    /* Read format flag: 0 = float32, 1 = int8 */
+    int32_t fmt_flag;
+    if (fread(&fmt_flag, 4, 1, f) != 1) {
+        fprintf(stderr, "Bad format flag\n"); return -1;
+    }
+    model_is_int8 = (fmt_flag != 0);
+
+    if (model_is_int8) {
+        /* Read int8 quantized weights + scales */
+        if (fread(W_e_q, sizeof(int8_t), VOCAB * D_EMB, f) != VOCAB * D_EMB) return -1;
+        if (fread(W_ih_q, sizeof(int8_t), 4 * D_HID * D_EMB, f) != 4 * D_HID * D_EMB) return -1;
+        if (fread(W_hh_q, sizeof(int8_t), 4 * D_HID * D_HID, f) != 4 * D_HID * D_HID) return -1;
+        if (fread(b_ih_q, sizeof(int8_t), 4 * D_HID, f) != 4 * D_HID) return -1;
+        if (fread(b_hh_q, sizeof(int8_t), 4 * D_HID, f) != 4 * D_HID) return -1;
+        if (fread(W_hy_q, sizeof(int8_t), VOCAB * D_HID, f) != VOCAB * D_HID) return -1;
+        if (fread(b_y_q, sizeof(int8_t), VOCAB, f) != VOCAB) return -1;
+        /* Per-row scales */
+        if (fread(W_e_scales, sizeof(float), VOCAB, f) != VOCAB) return -1;
+        if (fread(W_ih_scales, sizeof(float), 4 * D_HID, f) != 4 * D_HID) return -1;
+        if (fread(W_hh_scales, sizeof(float), 4 * D_HID, f) != 4 * D_HID) return -1;
+        if (fread(W_hy_scales, sizeof(float), VOCAB, f) != VOCAB) return -1;
+        /* Per-tensor bias scales */
+        if (fread(&b_ih_scale, sizeof(float), 1, f) != 1) return -1;
+        if (fread(&b_hh_scale, sizeof(float), 1, f) != 1) return -1;
+        if (fread(&b_y_scale, sizeof(float), 1, f) != 1) return -1;
+
+        /* Dequantize embedding to float32 for lookup */
+        for (int i = 0; i < VOCAB * D_EMB; i++) {
+            W_e[i] = (float)W_e_q[i] * W_e_scales[i / D_EMB];
+        }
+    } else {
+        /* Read float32 weights */
+        if (fread(W_e, sizeof(float), VOCAB * D_EMB, f) != VOCAB * D_EMB) return -1;
+        if (fread(W_ih, sizeof(float), 4 * D_HID * D_EMB, f) != 4 * D_HID * D_EMB) return -1;
+        if (fread(W_hh, sizeof(float), 4 * D_HID * D_HID, f) != 4 * D_HID * D_HID) return -1;
+        if (fread(b_ih, sizeof(float), 4 * D_HID, f) != 4 * D_HID) return -1;
+        if (fread(b_hh, sizeof(float), 4 * D_HID, f) != 4 * D_HID) return -1;
+        if (fread(W_hy, sizeof(float), VOCAB * D_HID, f) != VOCAB * D_HID) return -1;
+        if (fread(b_y, sizeof(float), VOCAB, f) != VOCAB) return -1;
+    }
 
     fclose(f);
     return 0;
@@ -146,6 +195,102 @@ static void lstm_step(uint8_t x_byte, float *h, float *c, float *logits) {
     /* Copy back state */
     memcpy(h, h_new, D_HID * sizeof(float));
     memcpy(c, c_new, D_HID * sizeof(float));
+}
+
+/* Helper: clamp int */
+static inline int clampi(int v, int lo, int hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+/* ---------- LSTM forward (int8 quantized) ---------- */
+/* Uses int8 weights with int32 accumulation for MACs.
+ * h, c kept in float32 for recurrent state precision.
+ * x (embedding output) is int8 for cache-friendly access. */
+static void lstm_step_int8(uint8_t x_byte, float *h, float *c, float *logits) {
+    /* Int8 embedding lookup */
+    const int8_t *x_q = &W_e_q[x_byte * D_EMB];
+
+    /* Gates: i, f, g, o — accumulate in int32 (computed below with separate scales) */
+
+    /* W_ih @ x_q: int8 × int8 → int32 */
+
+    /* W_hh @ h: convert h to int8 on-the-fly, int8 × int8 → int32 */
+    int8_t h_q[D_HID];
+    float h_abs_max = 0.0f;
+    for (int k = 0; k < D_HID; k++) {
+        float av = fabsf(h[k]);
+        if (av > h_abs_max) h_abs_max = av;
+    }
+    float h_scale = (h_abs_max > 0.0f) ? (h_abs_max / 127.0f) : 1.0f;
+    for (int k = 0; k < D_HID; k++) {
+        h_q[k] = (int8_t)clampi(roundf(h[k] / h_scale), -127, 127);
+    }
+
+    /* Compute gates with separate per-row scales for W_ih and W_hh contributions */
+    float gates_f[4 * D_HID];
+    for (int g = 0; g < 4 * D_HID; g++) {
+        int32_t acc_ih = 0;
+        int32_t acc_hh = 0;
+        for (int e = 0; e < D_EMB; e++) {
+            acc_ih += (int32_t)W_ih_q[g * D_EMB + e] * (int32_t)x_q[e];
+        }
+        for (int hid = 0; hid < D_HID; hid++) {
+            acc_hh += (int32_t)W_hh_q[g * D_HID + hid] * (int32_t)h_q[hid];
+        }
+        float ih_scale = W_ih_scales[g] * W_e_scales[x_byte];
+        float hh_scale = W_hh_scales[g] * h_scale;
+        gates_f[g] = (float)acc_ih * ih_scale + (float)acc_hh * hh_scale
+                   + (float)b_ih_q[g] * b_ih_scale + (float)b_hh_q[g] * b_hh_scale;
+    }
+
+    /* Activations */
+    float i_gate[D_HID], f_gate[D_HID], g_gate[D_HID], o_gate[D_HID];
+    for (int k = 0; k < D_HID; k++) {
+        i_gate[k] = sigmoidf(gates_f[k]);
+        f_gate[k] = sigmoidf(gates_f[D_HID + k]);
+        g_gate[k] = tanhf(gates_f[2 * D_HID + k]);
+        o_gate[k] = sigmoidf(gates_f[3 * D_HID + k]);
+    }
+
+    /* Cell and hidden */
+    float c_new[D_HID], h_new[D_HID];
+    for (int k = 0; k < D_HID; k++) {
+        c_new[k] = f_gate[k] * c[k] + i_gate[k] * g_gate[k];
+        h_new[k] = o_gate[k] * tanhf(c_new[k]);
+    }
+
+    /* Output logits: W_hy @ h_new, int8 × int8 → int32 */
+    int8_t h_new_q[D_HID];
+    float hn_abs_max = 0.0f;
+    for (int k = 0; k < D_HID; k++) {
+        float av = fabsf(h_new[k]);
+        if (av > hn_abs_max) hn_abs_max = av;
+    }
+    float hn_scale = (hn_abs_max > 0.0f) ? (hn_abs_max / 127.0f) : 1.0f;
+    for (int k = 0; k < D_HID; k++) {
+        h_new_q[k] = (int8_t)clampi(roundf(h_new[k] / hn_scale), -127, 127);
+    }
+
+    for (int v = 0; v < VOCAB; v++) {
+        int32_t acc = 0;
+        for (int k = 0; k < D_HID; k++) {
+            acc += (int32_t)W_hy_q[v * D_HID + k] * (int32_t)h_new_q[k];
+        }
+        logits[v] = (float)acc * (W_hy_scales[v] * hn_scale) + (float)b_y_q[v] * b_y_scale;
+    }
+
+    /* Copy back state */
+    memcpy(h, h_new, D_HID * sizeof(float));
+    memcpy(c, c_new, D_HID * sizeof(float));
+}
+
+/* Dispatch: select float32 AVX2 or int8 quantized LSTM step */
+static inline void lstm_step_dispatch(uint8_t x_byte, float *h, float *c, float *logits) {
+    if (model_is_int8) {
+        lstm_step_int8(x_byte, h, c, logits);
+    } else {
+        lstm_step(x_byte, h, c, logits);
+    }
 }
 
 /* ---------- Softmax ---------- */
@@ -247,11 +392,13 @@ static void arith_encode(ArithEncoder *e, int symbol, const uint32_t *cf, uint32
 }
 
 static uint8_t *arith_flush(ArithEncoder *e, size_t *out_len) {
-    /* Standard arithmetic coding flush: output precision + 1 bits
-     * (33 bits) to fully specify the final interval. Each bit is the
+    /* Standard arithmetic coding flush: output precision + 8 bits
+     * (40 bits) to fully specify the final interval. Each bit is the
      * top bit of the current low, followed by renormalization.
-     * This guarantees the decoder can recover the last symbol. */
-    for (int i = 0; i < 33; i++) {
+     * Using 40 bits (rather than the theoretical minimum of 33) provides
+     * extra disambiguation for larger files where the final interval
+     * may span multiple symbol boundaries. */
+    for (int i = 0; i < 40; i++) {
         int bit = (e->low >= AC_HALF) ? 1 : 0;
         arith_emit_bit(e, bit);
         if (bit) {
@@ -370,7 +517,7 @@ static int do_compress(const char *model_path, const char *input_path, const cha
             /* Uniform prior for first byte */
             for (int v = 0; v < VOCAB; v++) probs[v] = 1.0f / VOCAB;
         } else {
-            lstm_step(data[i - 1], h, c, probs);  /* logits -> probs via softmax */
+            lstm_step_dispatch(data[i - 1], h, c, probs);  /* logits -> probs via softmax */
             /* lstm_step writes logits, convert to probs */
             float max_val = probs[0];
             for (int v = 1; v < VOCAB; v++) if (probs[v] > max_val) max_val = probs[v];
@@ -444,7 +591,7 @@ static int do_decompress(const char *model_path, const char *input_path, const c
         if (i == 0) {
             for (int v = 0; v < VOCAB; v++) probs[v] = 1.0f / VOCAB;
         } else {
-            lstm_step(out[i - 1], h, c, probs);
+            lstm_step_dispatch(out[i - 1], h, c, probs);
             float max_val = probs[0];
             for (int v = 1; v < VOCAB; v++) if (probs[v] > max_val) max_val = probs[v];
             float sum = 0.0f;
@@ -510,7 +657,7 @@ static int do_test(const char *model_path, const char *test_path) {
             for (int v = 0; v < VOCAB; v++) probs[v] = 1.0f / VOCAB;
             total_neglog += -log2f(1.0f / VOCAB + 1e-12f);
         } else {
-            lstm_step(data[i - 1], h, c, probs);
+            lstm_step_dispatch(data[i - 1], h, c, probs);
             float max_val = probs[0];
             for (int v = 1; v < VOCAB; v++) if (probs[v] > max_val) max_val = probs[v];
             float sum = 0.0f;
@@ -560,7 +707,7 @@ static int do_test(const char *model_path, const char *test_path) {
         if (i == 0) {
             for (int v = 0; v < VOCAB; v++) probs[v] = 1.0f / VOCAB;
         } else {
-            lstm_step(out[i - 1], h, c, probs);
+            lstm_step_dispatch(out[i - 1], h, c, probs);
             float max_val = probs[0];
             for (int v = 1; v < VOCAB; v++) if (probs[v] > max_val) max_val = probs[v];
             float sum = 0.0f;
