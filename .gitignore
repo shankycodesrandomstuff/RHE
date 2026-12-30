@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[c]
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.venv/
+
+# C
+*.o
+*.so
+*.dylib
+.rhe1_compress
+
+# Model files (large binaries - kept in repo for reference)
+*.pt
+*.bin
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Obsidian
+.obsidian/
+*.log
