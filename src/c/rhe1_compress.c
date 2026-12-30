@@ -14,11 +14,20 @@
 #include <stdint.h>
 #include <math.h>
 #include <time.h>
+#include <immintrin.h>
 
 /* ---------- Hyperparameters (must match Python) ---------- */
 #define VOCAB 256
 #define D_EMB 128
 #define D_HID 256
+
+/* ---------- AVX2 helpers ---------- */
+/* Horizontal sum of 8 floats in an __m256 register */
+static inline float hsum256(__m256 v) {
+    float tmp[8] __attribute__((aligned(32)));
+    _mm256_store_ps(tmp, v);
+    return tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
+}
 
 /* ---------- Arithmetic coder (32-bit) ---------- */
 #define AC_TOP 0xFFFFFFFFu
@@ -85,20 +94,26 @@ static void lstm_step(uint8_t x_byte, float *h, float *c, float *logits) {
     float gates[4 * D_HID];
     for (int g = 0; g < 4 * D_HID; g++) gates[g] = b_ih[g] + b_hh[g];
 
-    /* W_ih @ x */
+    /* W_ih @ x (AVX2: 1024 x 128 @ 128 -> 1024) */
     for (int g = 0; g < 4 * D_HID; g++) {
-        const float *w = &W_ih[g * D_EMB];
-        float sum = 0.0f;
-        for (int e = 0; e < D_EMB; e++) sum += w[e] * x[e];
-        gates[g] += sum;
+        __m256 sum = _mm256_setzero_ps();
+        for (int e = 0; e < D_EMB; e += 8) {
+            __m256 w_val = _mm256_loadu_ps(&W_ih[g * D_EMB + e]);
+            __m256 x_val = _mm256_loadu_ps(&x[e]);
+            sum = _mm256_fmadd_ps(w_val, x_val, sum);
+        }
+        gates[g] += hsum256(sum);
     }
 
-    /* W_hh @ h */
+    /* W_hh @ h (AVX2: 1024 x 256 @ 256 -> 1024) */
     for (int g = 0; g < 4 * D_HID; g++) {
-        const float *w = &W_hh[g * D_HID];
-        float sum = 0.0f;
-        for (int hid = 0; hid < D_HID; hid++) sum += w[hid] * h[hid];
-        gates[g] += sum;
+        __m256 sum = _mm256_setzero_ps();
+        for (int hid = 0; hid < D_HID; hid += 8) {
+            __m256 w_val = _mm256_loadu_ps(&W_hh[g * D_HID + hid]);
+            __m256 h_val = _mm256_loadu_ps(&h[hid]);
+            sum = _mm256_fmadd_ps(w_val, h_val, sum);
+        }
+        gates[g] += hsum256(sum);
     }
 
     /* Activations */
@@ -117,12 +132,15 @@ static void lstm_step(uint8_t x_byte, float *h, float *c, float *logits) {
         h_new[k] = o_gate[k] * tanhf(c_new[k]);
     }
 
-    /* Output logits */
+    /* Output logits (AVX2: 256 x 256 @ 256 -> 256) */
     for (int v = 0; v < VOCAB; v++) {
-        float sum = b_y[v];
-        const float *w = &W_hy[v * D_HID];
-        for (int k = 0; k < D_HID; k++) sum += w[k] * h_new[k];
-        logits[v] = sum;
+        __m256 sum = _mm256_setzero_ps();
+        for (int k = 0; k < D_HID; k += 8) {
+            __m256 w_val = _mm256_loadu_ps(&W_hy[v * D_HID + k]);
+            __m256 h_val = _mm256_loadu_ps(&h_new[k]);
+            sum = _mm256_fmadd_ps(w_val, h_val, sum);
+        }
+        logits[v] = b_y[v] + hsum256(sum);
     }
 
     /* Copy back state */
@@ -205,9 +223,9 @@ static void arith_emit_bit(ArithEncoder *e, int bit) {
 }
 
 static void arith_encode(ArithEncoder *e, int symbol, const uint32_t *cf, uint32_t total) {
-    uint32_t range = e->high - e->low + 1;
-    e->high = e->low + range * cf[symbol + 1] / total - 1;
-    e->low = e->low + range * cf[symbol] / total;
+    uint64_t range = (uint64_t)e->high - e->low + 1;
+    e->high = (uint32_t)((uint64_t)e->low + range * cf[symbol + 1] / total) - 1;
+    e->low = (uint32_t)((uint64_t)e->low + range * cf[symbol] / total);
 
     while (1) {
         if (e->high < AC_HALF) {
@@ -229,17 +247,27 @@ static void arith_encode(ArithEncoder *e, int symbol, const uint32_t *cf, uint32
 }
 
 static uint8_t *arith_flush(ArithEncoder *e, size_t *out_len) {
-    /* Final disambiguation bit */
-    e->pending_bits++;
-    if (e->low < AC_FIRST_QTR) arith_emit_bit(e, 0);
-    else arith_emit_bit(e, 1);
+    /* Standard arithmetic coding flush: output precision + 1 bits
+     * (33 bits) to fully specify the final interval. Each bit is the
+     * top bit of the current low, followed by renormalization.
+     * This guarantees the decoder can recover the last symbol. */
+    for (int i = 0; i < 33; i++) {
+        int bit = (e->low >= AC_HALF) ? 1 : 0;
+        arith_emit_bit(e, bit);
+        if (bit) {
+            e->low -= AC_HALF;
+            e->high -= AC_HALF;
+        }
+        e->low = (e->low * 2) & AC_TOP;
+        e->high = ((e->high * 2) + 1) & AC_TOP;
+    }
 
-    /* Pack bits into bytes */
+    /* Pack bits into bytes (MSB first, pad with zeros) */
     size_t nbytes = (e->bits_count + 7) / 8;
     uint8_t *out = malloc(nbytes);
     memset(out, 0, nbytes);
     for (size_t i = 0; i < e->bits_count; i++) {
-        out[i / 8] |= (e->bits[i] << (7 - (i % 8)));
+        out[i / 8] |= (uint8_t)(e->bits[i] << (7 - (int)(i % 8)));
     }
     free(e->bits);
     *out_len = nbytes;
@@ -275,20 +303,20 @@ static void arith_init_dec(ArithDecoder *d, const uint8_t *data, size_t data_len
 }
 
 static int arith_decode(ArithDecoder *d, const uint32_t *cf, uint32_t total) {
-    uint32_t range = d->high - d->low + 1;
-    uint32_t cum = ((d->value - d->low + 1) * (uint64_t)total - 1) / range;
+    uint64_t range = (uint64_t)d->high - d->low + 1;
+    uint32_t cum = (uint32_t)((((uint64_t)d->value - d->low + 1) * (uint64_t)total - 1) / range);
 
-    /* Binary search for symbol */
+    /* Binary search for symbol: find largest s such that cf[s] <= cum */
     int lo = 0, hi = VOCAB - 1;
     int sym = 0;
     while (lo <= hi) {
         int mid = (lo + hi) / 2;
-        if (cf[mid + 1] <= cum) { lo = mid + 1; sym = mid; }
+        if (cf[mid] <= cum) { sym = mid; lo = mid + 1; }
         else hi = mid - 1;
     }
 
-    d->high = d->low + range * cf[sym + 1] / total - 1;
-    d->low = d->low + range * cf[sym] / total;
+    d->high = (uint32_t)((uint64_t)d->low + range * cf[sym + 1] / total) - 1;
+    d->low = (uint32_t)((uint64_t)d->low + range * cf[sym] / total);
 
     while (1) {
         if (d->high < AC_HALF) {
@@ -355,8 +383,8 @@ static int do_compress(const char *model_path, const char *input_path, const cha
         uint32_t total = cf[VOCAB];
         arith_encode(&enc, data[i], cf, total);
 
-        if ((i + 1) % 100000 == 0) {
-            fprintf(stderr, "  byte %ld/%ld\n", i + 1, n);
+        if ((i + 1) % 10000 == 0) {
+            fprintf(stderr, "  byte %ld/%ld  bits=%zu\n", i + 1, n, enc.bits_count);
         }
     }
 
