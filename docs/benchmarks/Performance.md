@@ -33,38 +33,42 @@
 | LSTM + PPM 0,1,2,5 | 5 | 4.6125 | 4.6028 | Linear mixing, LR=0.5 - no improvement |
 | LSTM + PPM 0,1,2,5 | 5 | 4.6234 | - | Linear mixing, LR=2.0 - no improvement |
 
-**Context mixing with PPM does NOT improve bpc.** PPM models don't add information the LSTM doesn't already capture. The LSTM is a more powerful model than PPM for this data.
+**Context mixing with PPM does NOT improve bpc.** PPM models don't add information the LSTM doesn't already capture.
 
-## bpc Plateau Analysis
+## Model Architecture Experiments
 
-| Experiment | bpc | Change |
-|------------|-----|--------|
+| Experiment | bpc | Notes |
+|------------|-----|-------|
 | LSTM 1-epoch (The Idiot only) | 5.48 | - |
 | LSTM 3-epoch (The Idiot only) | 4.59 | -0.89 |
 | LSTM 3-epoch (both books) | 4.58-4.60 | -0.01 |
 | LSTM 5-epoch (The Idiot only) | 4.62 | +0.03 (overfitting?) |
+| LSTM d_hid=512, 2 layers (both books) | 4.63 | worse - bigger not better |
 
-**The LSTM has plateaued at ~4.6 bpc.** More training, more data, and bigger models yield diminishing returns. To reach 0.8 bpc (Hutter target), we need a fundamentally different approach.
+## Big Model Training on enwiki9 (IN PROGRESS)
 
-## Next Steps for bpc Improvement
+Training d_hid=512, 2-layer LSTM on enwiki9 train split (900MB).
+Test set: enwiki9 test split (100MB, held-out).
+Model will be saved to: `/home/shanky/rhe1-work/neural/enwik9_model_big.pt`
 
-1. **Context mixing with diverse model types** - PPM didn't help; try word models, position models, character n-gram models
-2. **Bigger LSTM model** - d_hid=512 training (in progress)
-3. **Preprocessing** - Domain-specific transforms (strip Gutenberg headers, normalize whitespace)
-4. **Hybrid neural + statistical** - Mix LSTM predictions with statistical models in a more sophisticated way
+## bpc Plateau Analysis (Confirmed)
 
-## Implementation Details
+**The single LSTM has plateaued at ~4.6 bpc.** More training, more data, bigger models, and PPM context mixing all fail to improve bpc significantly.
 
-**Optimization:** AVX2 SIMD for LSTM matrix-vector multiplies in `lstm_step()`:
-- `W_ih @ x`: (1024 × 128) @ (128,) → vectorized across inner dimension (128, divisible by 8)
-- `W_hh @ h`: (1024 × 256) @ (256,) → vectorized across inner dimension (256, divisible by 8)
-- `W_hy @ h`: (256 × 256) @ (256,) → vectorized across inner dimension (256, divisible by 8)
+**To reach 0.8 bpc (Hutter Prize target), we need a fundamentally different approach.**
 
-**Arithmetic coder fix:** Increased flush from 33 to 40 bits to ensure correct disambiguation on larger files (500KB+).
+## Next Steps for bpc Improvement (Priority Order)
 
-**CPU:** Intel i3-1115G4 @ 3.00GHz (AVX2 + AVX512), 4 cores (2c/4t), 7.5 GB RAM.
+1. **Wait for enwiki9-specific model training to complete** - Train on target corpus may improve bpc
+2. **Context mixing with DIVERSE model types** - PPM didn't help because it captures same byte patterns. Try:
+   - Word-level context model (predicts whole words)
+   - Position-based model (uses position in document as context)
+   - Character n-gram models with different context than PPM
+   - Sparse context models (PAQ-style)
 
-**Compiler:** gcc -O3 -march=native -lm
+3. **enwiki9-specific preprocessing** - Strip XML tags, normalize Wikipedia markup, handle entities separately
+
+4. **Much larger models** - Transformer-scale if LSTM d_hid=512 doesn't help
 
 ## Performance Target Status
 
@@ -85,13 +89,13 @@ At current speed (~22,000 bytes/sec compress, ~22,000 bytes/sec decompress):
 ## Remaining Open Questions
 
 1. **Context mixing with diverse model types** - PPM didn't help; need word models, position models, or other model types that capture different redundancy
-2. **Bigger LSTM model** - d_hid=512 training (in progress) - may improve bpc slightly
-3. **Preprocessing** - Domain-specific transforms (strip Gutenberg headers, normalize whitespace) could reduce entropy
+2. **Bigger LSTM model** - d_hid=512 training on enwiki9 (in progress) - testing if training on target corpus helps
+3. **Preprocessing** - Domain-specific transforms for enwiki9 XML (strip markup tags, normalize entities) could reduce entropy significantly
 4. **int8 quantization** - Could reduce model size from ~2MB to ~0.5MB, but previous attempt degraded bpc to ~8.0 (per-tensor quantization too coarse)
 
 ## Next Steps
 
-1. Wait for big model (d_hid=512) training to complete, test on held-out data
+1. Wait for enwiki9 d_hid=512 model training to complete, test on held-out enwiki9 test split
 2. Try context mixing with non-PPM models (word-level, position-based)
-3. Try preprocessing (strip Gutenberg headers/footers from books)
+3. Try preprocessing (strip Gutenberg headers/footers from books; strip XML tags from enwiki9)
 4. Push all changes to GitHub RHE repo
